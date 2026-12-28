@@ -44,8 +44,12 @@ def validate(value):
             value.update(speedMinKmh=speed, speedMaxKmh=speed)
         value.setdefault('speedStepKmh', 3)
         value.setdefault('direction', 'download')
-    if not isinstance(value,dict) or set(value)!=set(defaults()):
+    # capacityProvider is optional (absent = ideal provider); every other field is required.
+    if not isinstance(value,dict) or set(value)-{'capacityProvider'}!=set(defaults()):
         raise ValueError('Invalid CONFIG fields')
+    provider=value.get('capacityProvider',{})
+    if not isinstance(provider,dict) or provider.get('mode','ideal') not in ('ideal','adaptive'):
+        raise ValueError('capacityProvider.mode must be ideal or adaptive')
     if value['direction'] not in DIRECTIONS:
         raise ValueError('Direction must be download or upload')
     coverage=value['wirelessCoverage']
@@ -144,4 +148,6 @@ def wireless(config,seconds,rate):
                   period_seconds=seconds*rate/4,
                   loss_percent={k:v['perPercent'] for k,v in config['radios'].items()},
                   direction=direction(config))
+    if config.get('capacityProvider'):
+        result['capacityProvider']=config['capacityProvider']
     return result

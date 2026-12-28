@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 from worker_control import Clock, write_json
+from capacity_provider import AdaptiveEstimator, QueueSensor
 
 
 def tc(*args):
@@ -92,6 +93,15 @@ def worker(args):
     randomizer = random.Random(run.int)
     previous_key = None
     capacity = args.capacity
+    provider = config.get('capacityProvider', {})
+    mode = provider.get('mode', 'ideal')
+    if mode not in ('ideal', 'adaptive'):
+        raise ValueError('capacityProvider.mode must be ideal or adaptive')
+    estimator = AdaptiveEstimator(provider.get('estimation'), provider.get('initialCapacityMbps', 10))
+    sensor = QueueSensor()
+    reported, estimator_state, radio_queue = capacity, None, None
+    interval = provider.get('reportingIntervalMs', 1000) / 1000
+    last_report = 0.0
     try:
         reset_radio_queues()
         while clock.elapsed < args.seconds:
@@ -104,14 +114,30 @@ def worker(args):
                 technology = '4G' if constrained else '5G'
                 apply_radio(capacity, radio_loss(config, technology), config['one_way_delay_ms'], config.get('direction', 'download'))
                 previous_key = key
-            write_json(str(Path(args.counter_file).parent / 'capacity.json'), {'downlinkCapacityMbps': capacity, 'uplinkCapacityMbps': capacity, 'observedUnixMs': int(time.time()*1000)})
+            direction = config.get('direction', 'download')
+            qdiscs = {suffix: tc('-s', '-j', 'qdisc', 'show', 'dev', devices(suffix, direction)[0]) for suffix in ['o', 'r']}
+            # The radio queue is measured in both modes (throughput and standing delay shared by every class).
+            now = time.monotonic()
+            measured = sensor.sample(qdiscs['r'], now)
+            if measured:
+                radio_queue = {'throughput_mbps': round(measured[0], 2), 'queue_delay_ms': round(measured[1], 1)}
+            if mode == 'ideal':
+                # Ideal provider: reports the emulated capacity as is (validates QoS logic, not estimation).
+                reported = capacity
+            elif measured and now - last_report >= 0.1:
+                # Adaptive provider: sees RAT, throughput and queue delay of the QoS branch only. Never `capacity`.
+                technology = '4G' if constrained else '5G'
+                reported = estimator.update(now, technology, measured[0], measured[1], connected=bool(capacity))
+                estimator_state = {'state': estimator.state, **radio_queue}
+                last_report = now
+            write_json(str(Path(args.counter_file).parent / 'capacity.json'), {'downlinkCapacityMbps': int(reported), 'uplinkCapacityMbps': int(reported), 'observedUnixMs': int(time.time()*1000), 'rat': '4G' if constrained else '5G'})
             write_json(args.counter_file, {'run_id': str(run), 'owner': 'external-wireless-simulator',
-                'configured_mbps': capacity, 'technology': '4G' if constrained else '5G',
+                'configured_mbps': capacity, 'capacity_mode': mode, 'reported_mbps': int(reported), 'estimator': estimator_state, 'radio_queue': radio_queue, 'technology': '4G' if constrained else '5G',
                 'bars': 0 if capacity == 0 else 2 if constrained else 5, 'slot': slot,
                 'loss_percent': radio_loss(config, '4G' if constrained else '5G') if capacity else 100,
                 'elapsed_seconds': clock.elapsed, 'startup_blocked': bool(clock.start_gate and clock.start_gate.exists()),
                 'direction': config.get('direction', 'download'),
-                'qdiscs': {suffix: tc('-s', '-j', 'qdisc', 'show', 'dev', devices(suffix, config.get('direction', 'download'))[0]) for suffix in ['o', 'r']},
+                'qdiscs': qdiscs,
                 'updated_unix_ms': int(time.time() * 1000), 'error': None})
             time.sleep(.2)
     except Exception as error:

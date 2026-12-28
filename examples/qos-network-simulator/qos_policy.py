@@ -24,8 +24,13 @@ def load():
 
 def wireless():
     value = yaml.load((BASE / 'simulator-wireless.yaml').read_text(), Loader=StrictLoader)
-    if set(value) != {'low_percent', 'high_percent', 'period_seconds', 'update_seconds', 'loss_percent', 'one_way_delay_ms', 'congestion_control'}:
+    required = {'low_percent', 'high_percent', 'period_seconds', 'update_seconds', 'loss_percent', 'one_way_delay_ms', 'congestion_control'}
+    # capacityProvider is optional: absent means the ideal provider.
+    if not required <= set(value) or set(value) - required - {'capacityProvider'}:
         raise ValueError('Invalid external wireless fields')
+    provider = value.get('capacityProvider', {})
+    if not isinstance(provider, dict) or provider.get('mode', 'ideal') not in ['ideal', 'adaptive']:
+        raise ValueError('capacityProvider.mode must be ideal or adaptive')
     for key in ['low_percent', 'high_percent']:
         if len(value[key]) != 2 or any(type(n) is not int or not 0 <= n <= 100 for n in value[key]) or value[key][0] > value[key][1]:
             raise ValueError('Invalid wireless percentage range')

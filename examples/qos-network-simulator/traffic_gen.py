@@ -30,11 +30,55 @@ def tcp_info(sock):
 
 UDP_CHUNK = 1200   # payload bytes per datagram (stays below a typical path MTU)
 UDP_BURST = 64     # datagrams sent per loop pass, so Python can reach high bit rates
-UDP_HEADER = struct.Struct('!16sQQ')   # run id, byte goal, datagram sequence
+UDP_HEADER = struct.Struct('!16sQQd')  # run id, byte goal, datagram sequence, send time (host monotonic clock, s)
 UDP_REPORT = struct.Struct('!16sI')    # run id, receiver-measured loss in 1/1000 (like an RTCP receiver report)
 UDP_REPORT_SECONDS = .1
 UDP_LOSS_HOLD, UDP_LOSS_CUT = .02, .10  # loss below HOLD: probe up; above CUT: back off; between: hold
 UDP_MIN_MBPS = .1
+
+
+class DelayStats:
+    """One-way delay of the received datagrams.
+
+    Sender and receiver run on the same host, so they share the monotonic clock and the transit time is exact.
+    jitter_ms is the RFC 3550 interarrival jitter; ipdv_* are the changes of the delay between consecutive datagrams.
+    """
+    BUCKETS = 1000  # 1 ms buckets; the last one collects everything above
+
+    def __init__(self):
+        self.hist = [0] * self.BUCKETS
+        self.count = 0
+        self.jitter = 0.0
+        self.last = None
+        self.ipdv_sum = 0.0
+        self.ipdv_max = 0.0
+
+    def add(self, transit):
+        transit = max(0.0, transit)
+        self.count += 1
+        self.hist[min(self.BUCKETS - 1, int(transit * 1000))] += 1
+        if self.last is not None:
+            change = abs(transit - self.last)
+            self.jitter += (change - self.jitter) / 16
+            self.ipdv_sum += change
+            self.ipdv_max = max(self.ipdv_max, change)
+        self.last = transit
+
+    def percentile(self, p):
+        target, seen = self.count * p / 100, 0
+        for index, n in enumerate(self.hist):
+            seen += n
+            if seen >= target:
+                return index + 0.5  # bucket centre, ms
+        return None
+
+    def snapshot(self):
+        if not self.count:
+            return None
+        return {'count': self.count, 'jitter_ms': round(self.jitter * 1000, 3),
+                'ipdv_mean_ms': round(self.ipdv_sum / max(1, self.count - 1) * 1000, 3),
+                'ipdv_max_ms': round(self.ipdv_max * 1000, 3),
+                'p50_ms': self.percentile(50), 'p95_ms': self.percentile(95), 'p99_ms': self.percentile(99)}
 
 
 def udp_worker(args):
@@ -55,6 +99,7 @@ def udp_worker(args):
     peer, last_report, loss_percent = None, 0.0, None
     adaptive = args.udp_adapt == 'on'
     rate_mbps, last_feedback = None, time.monotonic()
+    delay_stats = DelayStats()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     def publish(error=None):
@@ -67,6 +112,7 @@ def udp_worker(args):
             'completed': bool(args.total_bytes and (received if args.action=='receive' else sent)>=args.total_bytes),
             'offered_demand_mbps': args.demand_mbps if args.action == 'send' else None,
             'rate_adaptation': adaptive, 'udp_rate_mbps': rate_mbps, 'udp_loss_percent': loss_percent,
+            'delay': delay_stats.snapshot() if args.action == 'receive' else None,
             'tcp': None, 'updated_unix_ms': int(time.time() * 1000), 'error': error})
 
     try:
@@ -105,7 +151,9 @@ def udp_worker(args):
                             break
                         if len(data) < UDP_HEADER.size or UDP_HEADER.unpack_from(data)[0] != run.bytes:
                             continue  # not this run's datagram
-                        sequence_number = UDP_HEADER.unpack_from(data)[2]
+                        header = UDP_HEADER.unpack_from(data)
+                        sequence_number = header[2]
+                        delay_stats.add(time.monotonic() - header[3])
                         received += len(data) - UDP_HEADER.size
                         max_seq, interval_count, peer = max(max_seq, sequence_number), interval_count + 1, address
                         if first_payload_unix_ms is None:
@@ -161,7 +209,7 @@ def udp_worker(args):
                     break
                 try:
                     sequence += 1
-                    sock.send(UDP_HEADER.pack(run.bytes, args.total_bytes, sequence) + PAYLOAD[:amount])
+                    sock.send(UDP_HEADER.pack(run.bytes, args.total_bytes, sequence, time.monotonic()) + PAYLOAD[:amount])
                 except (BlockingIOError, ConnectionRefusedError):
                     break  # send buffer full or receiver not listening yet: the datagram is lost
                 sent += amount
